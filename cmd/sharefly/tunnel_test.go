@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -137,6 +140,70 @@ func TestTunnelRestartsAfterCrash(t *testing.T) {
 	tun.run(ctx)
 	if runs := len(strings.Fields(readFile(t, filepath.Join(dir, "pids")))); runs < 3 {
 		t.Errorf("cloudflared started %d times in 500ms, want repeated restarts", runs)
+	}
+}
+
+// runWatched runs a tunnel for a while against a fake cloudflared whose /ready answers with status, and returns how
+// many times cloudflared was started. edgeUp gets the number of the check, from 1.
+func runWatched(t *testing.T, mode string, status int, stuckAfter time.Duration, edgeUp func(n int32) bool) int {
+	t.Helper()
+	metrics := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ready" {
+			t.Errorf("metrics request to %s, want /ready", r.URL.Path)
+		}
+		w.WriteHeader(status)
+	}))
+	defer metrics.Close()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+echo $$ >> "` + dir + `/pids"
+echo "INF Starting metrics server on ` + strings.TrimPrefix(metrics.URL, "http://") + `/metrics" >&2
+exec sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "cloudflared"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	tun, err := newTunnel(mode, testToken, "127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checks atomic.Int32
+	tun.minBackoff, tun.checkEvery, tun.stuckAfter = 10*time.Millisecond, 20*time.Millisecond, stuckAfter
+	tun.edgeUp = func(context.Context) bool { return edgeUp(checks.Add(1)) }
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	tun.run(ctx)
+	return len(strings.Fields(readFile(t, filepath.Join(dir, "pids"))))
+}
+
+// After an outage cloudflared can wait minutes before it retries, so links would stay dead with the network back.
+// The server must restart it, and only when that can help.
+func TestTokenTunnelRestartsWhenStuck(t *testing.T) {
+	always := func(int32) bool { return true }
+	never := func(int32) bool { return false }
+	afterOutage := func(n int32) bool { return n > 3 }
+	tests := []struct {
+		name       string
+		mode       string
+		status     int
+		stuckAfter time.Duration
+		edgeUp     func(int32) bool
+		restarts   bool
+	}{
+		{"edge back after an outage", tunnelToken, 503, time.Hour, afterOutage, true},
+		{"no connection for too long", tunnelToken, 503, 50 * time.Millisecond, always, true},
+		{"edge still unreachable", tunnelToken, 503, 50 * time.Millisecond, never, false},
+		{"cloudflared still connecting", tunnelToken, 503, time.Hour, always, false},
+		{"connected", tunnelToken, 200, 50 * time.Millisecond, always, false},
+		{"quick tunnel keeps its URL", tunnelQuick, 503, 50 * time.Millisecond, always, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if runs := runWatched(t, tt.mode, tt.status, tt.stuckAfter, tt.edgeUp); (runs > 1) != tt.restarts {
+				t.Errorf("cloudflared started %d times, want restarts = %v", runs, tt.restarts)
+			}
+		})
 	}
 }
 
